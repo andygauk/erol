@@ -279,7 +279,7 @@ def resolve_path(src):
 # --- handler -----------------------------------------------------------------
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "Erol/0.1"
+    server_version = "Erol/1.0.0"
 
     def _send(self, code, body, ctype="text/plain; charset=utf-8", extra=None):
         if isinstance(body, (dict, list)):
