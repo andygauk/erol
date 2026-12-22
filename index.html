@@ -46,6 +46,7 @@
   }
   .empty .big{font-size:44px; margin-bottom:10px}
   .grid{display:grid; grid-template-columns:repeat(auto-fill,minmax(330px,1fr)); gap:18px; margin-top:16px}
+  .morebar{display:flex; gap:12px; align-items:center; justify-content:center; flex-wrap:wrap; padding:22px 0 4px}
   .card{
     background:var(--panel); border:1px solid var(--border); border-radius:14px;
     overflow:hidden; display:flex; flex-direction:column; position:relative;
@@ -182,10 +183,14 @@
 <main>
   <div class="empty" id="empty" style="display:none">
     <div class="big">🖼️</div>
-    <div><b>No screenshots yet.</b></div>
-    <div style="margin-top:6px">Press <kbd>Ctrl</kbd>+<kbd>V</kbd> anywhere here to paste a screenshot. The hosted version cannot automatically read your computer's screenshot folder.</div>
+    <div><b id="empty-title">No screenshots yet.</b></div>
+    <div style="margin-top:6px" id="empty-hint">Press <kbd>Ctrl</kbd>+<kbd>V</kbd> anywhere here to paste a screenshot.</div>
   </div>
   <div class="grid" id="grid"></div>
+  <div class="morebar" id="morebar" style="display:none">
+    <button class="btn-remove" id="more-btn">Show older screenshots</button>
+    <span id="more-note" style="color:var(--muted); font-size:12.5px"></span>
+  </div>
 </main>
 
 <!-- paste hint -->
@@ -253,6 +258,12 @@ let items = [];        // [{name,src,url,desc,mtime,is_new}]
 let known = new Set(); // names we've already seen (for NEW badge)
 let pollTimer = null;
 let isHosted = false;
+let watchDirs = [];    // folders the server is reading screenshots from
+let watchSource = "";  // "config.json" | "auto-detected"
+// A real screenshot folder usually holds months of history. Render the newest
+// few so today's captures are what you see, and page the rest in on request.
+const MAX_CARDS = 30;
+let showAll = false;
 
 const grid = $("grid"), empty = $("empty");
 
@@ -313,19 +324,30 @@ function byNameRendered(name){
 function cssSafe(s){ return s.replace(/[^a-zA-Z0-9_-]/g, "_"); }
 
 /* ---------- render ---------- */
+function visibleItems(){
+  return showAll ? items : items.slice(0, MAX_CARDS);
+}
+
+/* What the handoff packs: everything on screen, plus any card you described
+   even if it has since scrolled behind the "newest N" fold. */
+function packItems(){
+  return items.filter((it, idx) => showAll || idx < MAX_CARDS || (it.desc || "").trim());
+}
+
 function render(list){
+  const shown = visibleItems();
   empty.style.display = list.length ? "none" : "block";
   // show "Clear all" only when there are cards to clear
   $("clear-btn").style.display = list.length ? "inline-block" : "none";
   // keep DOM work cheap: rebuild only if new cards appeared or order changed
   const currentIds = [...grid.children].map(c => c.dataset.key);
-  const wantIds = list.map(i => i.name);
+  const wantIds = shown.map(i => i.name);
   if(JSON.stringify(currentIds) === JSON.stringify(wantIds)){
     updateCounters(list);
     return;
   }
   grid.innerHTML = "";
-  for(const it of list){
+  for(const it of shown){
     grid.appendChild(card(it));
   }
   updateCounters(list);
@@ -374,6 +396,20 @@ function updateCounters(list){
   btn.textContent = doneCount > 0
     ? `→ Hand off to AI (${doneCount})`
     : `→ Hand off to AI`;
+  // Pager: a real screenshot folder holds months of history, so say how much of
+  // it is on screen rather than silently showing a slice.
+  const bar = $("morebar");
+  if(total <= MAX_CARDS){
+    bar.style.display = "none";
+  }else{
+    bar.style.display = "flex";
+    $("more-btn").textContent = showAll
+      ? `Show only the newest ${MAX_CARDS}`
+      : `Show ${total - MAX_CARDS} older screenshot(s)`;
+    $("more-note").textContent = showAll
+      ? `Showing all ${total} screenshots in the watched folder.`
+      : `Showing the newest ${MAX_CARDS} of ${total}. Nothing is deleted — the rest stay on disk.`;
+  }
 }
 
 /* ---------- persistence ---------- */
@@ -477,12 +513,16 @@ async function clearAll(){
 
 $("clear-btn").addEventListener("click", clearAll);
 
+/* "newest N" pager — reveal the older screenshots already on disk, or fold them
+   away again. Nothing here archives or deletes anything. */
+$("more-btn").addEventListener("click", () => { showAll = !showAll; render(items); });
+
 /* ---------- handoff ---------- */
 $("handoff-btn").addEventListener("click", async () => {
   const btn = $("handoff-btn"), label = btn.textContent;
   btn.disabled = true; btn.textContent = "Packaging…";
   try{
-    const payload = items.map(i => ({src: i.src, desc: i.desc || ""}));
+    const payload = packItems().map(i => ({src: i.src, desc: i.desc || ""}));
     const res = await api("/api/export", {
       method:"POST", headers:{"Content-Type":"application/json"},
       body: JSON.stringify({items: payload, publish: $("publish-check").checked})
@@ -595,9 +635,16 @@ async function init(){
   try{
     const st = await api("/api/status");
     isHosted = !!st.hosted;
-    $("folder-pill").textContent = st.hosted ? "☁️ Hosted: paste/upload" : "📁 " + (st.screenshots_dir || "…");
-    $("folder-pill").title = st.screenshots_dir || "";
-    if(st.watched_exists === false && !st.hosted) toast("Watched folder not found — check path in config.json", true);
+    watchDirs = st.screenshots_dirs || (st.screenshots_dir ? [st.screenshots_dir] : []);
+    watchSource = st.watch_source || "";
+    const primary = watchDirs[0] || st.screenshots_dir || "";
+    const baseName = primary.split(/[\\/]/).filter(Boolean).pop() || primary;
+    $("folder-pill").textContent = st.hosted
+      ? "☁️ Hosted: paste/upload"
+      : "📁 " + baseName + (watchDirs.length > 1 ? ` +${watchDirs.length - 1}` : "");
+    $("folder-pill").title = st.hosted ? "" : watchDirs.join("\n");
+    setEmptyState(st);
+    if(!st.hosted && st.watched_exists === false) toast("Watched folder not found — check screenshots_dir in config.json", true);
   }catch(e){
     toast("Could not reach Erol server.", true);
   }
@@ -605,6 +652,38 @@ async function init(){
   pollTimer = setInterval(() => loadImages(), 2500);
   // refresh last-poll timer text
   setInterval(() => { $("poll-pill").textContent = "🔄 " + new Date().toLocaleTimeString(); }, 1000);
+}
+
+/* Empty-state copy has to match the mode: only the hosted build is limited to
+   paste/upload — locally Erol really does read the screenshot folder, so say
+   which folder it is reading and what to do when nothing has appeared yet. */
+function setEmptyState(st){
+  const hint = $("empty-hint"), title = $("empty-title");
+  if(!hint) return;
+  if(st.hosted){
+    title.textContent = "No screenshots yet.";
+    hint.innerHTML = "Press <kbd>Ctrl</kbd>+<kbd>V</kbd> anywhere here to paste a screenshot. "
+      + "The hosted version cannot automatically read your computer's screenshot folder.";
+    return;
+  }
+  const dirs = watchDirs;
+  if(!dirs.length){
+    title.textContent = "No screenshot folder to watch.";
+    hint.innerHTML = "Add your screenshot folder to <code>config.json</code> as "
+      + '<code>{"screenshots_dir": "C:/Users/you/Pictures/Screenshots"}</code>.';
+    return;
+  }
+  const counts = st.screenshots_counts || {};
+  const anyFiles = dirs.some(d => counts[d] > 0);
+  title.textContent = anyFiles ? "No new screenshots yet." : "No screenshots yet.";
+  hint.innerHTML = "Reading " + (dirs.length > 1 ? "these folders" : "this folder")
+    + ":<br>" + dirs.map(d => "<code>" + escapeHtml(d) + "</code>").join("<br>")
+    + "<br><br>Take a screenshot and it shows up here within a couple of seconds "
+    + "(Windows: <kbd>Win</kbd>+<kbd>PrtScn</kbd>, or Snipping Tool with auto-save on; "
+    + "macOS: <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>3</kbd>). "
+    + "You can also press <kbd>Ctrl</kbd>+<kbd>V</kbd> to paste one you copied."
+    + (st.watch_source === "auto-detected"
+        ? "<br><br>Folder auto-detected. Override it any time in <code>config.json</code>." : "");
 }
 init();
 </script>

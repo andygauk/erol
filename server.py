@@ -15,11 +15,13 @@ Endpoints:
   POST /api/actions           archive the current described screenshots (set aside)
   POST /api/export            build the handoff bundle
 """
+import glob
 import json
 import os
 import shutil
-import time
+import sys
 import threading
+import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, unquote, unquote_plus
@@ -28,20 +30,146 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 INDEX = os.path.join(ROOT, "index.html")
 
 # --- config ------------------------------------------------------------------
-# Default watched folder. Cross-platform default: a `screenshots/` folder next to
-# the project, created on demand. Point `config.json` at your own screenshot
-# autosave folder to watch that instead (see config.example.json).
-SCREENSHOTS_DIR = os.path.join(ROOT, "screenshots")
-os.makedirs(SCREENSHOTS_DIR, exist_ok=True)
-# Override with a local config.json if the folder lives elsewhere / differs.
+# Which folders Erol watches, in priority order:
+#   1. config.json `screenshots_dir` (a path, or `screenshots_dirs` for a list).
+#   2. Auto-detected OS screenshot folders — see detect_screenshot_dirs().
+# Auto-detection is the default because a folder next to the checkout watches
+# nothing: the OS writes screenshots to ~/Pictures/Screenshots, or under OneDrive
+# (which sync-conflict resolution can rename to "Screenshots 1"), and then the app
+# looks broken on first run.
 CONFIG_PATH = os.path.join(ROOT, "config.json")
-if os.path.exists(CONFIG_PATH):
+
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
+
+
+def _read_config():
+    """config.json as a dict ({} when absent, unreadable or malformed)."""
+    if not os.path.exists(CONFIG_PATH):
+        return {}
     try:
         with open(CONFIG_PATH, encoding="utf-8") as f:
             cfg = json.load(f)
-        SCREENSHOTS_DIR = cfg.get("screenshots_dir", SCREENSHOTS_DIR)
+        return cfg if isinstance(cfg, dict) else {}
     except Exception as e:
         print("[config] could not read config.json:", e)
+        return {}
+
+
+def _expand(path):
+    """Expand ~ and %VARS% and make a user-supplied folder path absolute."""
+    return os.path.abspath(os.path.expandvars(os.path.expanduser(str(path).strip())))
+
+
+def _dir_stats(d):
+    """(image count, newest image mtime) for a folder; (0, 0.0) if unusable."""
+    count, newest = 0, 0.0
+    try:
+        with os.scandir(d) as it:
+            for e in it:
+                try:
+                    if e.is_file() and e.name.lower().endswith(IMAGE_EXT):
+                        count += 1
+                        newest = max(newest, e.stat().st_mtime)
+                except OSError:
+                    continue
+    except OSError:
+        return 0, 0.0
+    return count, newest
+
+
+def detect_screenshot_dirs():
+    """Likely screenshot folders for this OS, most likely first.
+
+    Each candidate set includes both "Screenshots" and any "Screenshots*" sibling,
+    because OneDrive/Explorer sync-conflict resolution renames the real folder to
+    "Screenshots 1" while the OS keeps writing there.
+    """
+    home = os.path.expanduser("~")
+    out = []
+
+    def add(path):
+        try:
+            p = _expand(path)
+        except Exception:
+            return
+        if p and p not in out:
+            out.append(p)
+
+    def add_with_siblings(base):
+        for d in sorted(glob.glob(os.path.join(base, "Screenshots*"))):
+            add(d)
+        add(os.path.join(base, "Screenshots"))
+
+    if os.name == "nt":
+        # The registry knows the folder if the user (or OneDrive) ever moved it.
+        try:
+            import winreg
+            key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+                for name in ("{B7B193AB-3F5E-4722-8B5D-8C3C1A2A39A6}",  # Screenshots
+                             "My Pictures"):
+                    try:
+                        raw, _ = winreg.QueryValueEx(k, name)
+                    except OSError:
+                        continue
+                    if not raw:
+                        continue
+                    if name == "My Pictures":
+                        add_with_siblings(str(raw))
+                    else:
+                        add(str(raw))   # explicitly configured Screenshots folder
+        except Exception:
+            pass
+        for base in (os.path.join(home, "Pictures"),
+                     os.path.join(home, "OneDrive", "Pictures"),
+                     os.path.join(home, "OneDrive - Personal", "Pictures")):
+            add_with_siblings(base)
+    elif sys.platform == "darwin":
+        add(os.path.join(home, "Pictures", "Screenshots"))
+        add(os.path.join(home, "Desktop"))          # macOS default capture target
+    else:
+        add_with_siblings(os.path.join(home, "Pictures"))
+        add(os.path.join(home, "Desktop"))
+    return out
+
+
+def _resolve_watch_dirs(candidates=None):
+    """Return (dirs, source) — the folders to watch, best first.
+
+    `candidates` is only passed by the tests; production always uses detection.
+    """
+    cfg = _read_config()
+    override = cfg.get("screenshots_dir") or cfg.get("screenshots_dirs")
+    if override:
+        paths = override if isinstance(override, (list, tuple)) else [override]
+        dirs = [_expand(p) for p in paths if str(p).strip()]
+        if dirs:
+            return dirs, "config.json"
+        print("[config] screenshots_dir is empty — falling back to auto-detection")
+    if candidates is None:
+        candidates = detect_screenshot_dirs()
+    scored = [(d,) + _dir_stats(d) for d in candidates]
+    # Folders already holding screenshots win (newest activity first), then
+    # existing-but-empty ones (so the OS switching folders later still works),
+    # then the conventional path — created below.
+    have = sorted([t for t in scored if t[1] > 0], key=lambda t: (t[2], t[1]), reverse=True)
+    rest = [t for t in scored if t[1] == 0 and os.path.isdir(t[0])]
+    dirs = [t[0] for t in have] + [t[0] for t in rest]
+    if not dirs:
+        conventional = next((d for d in detect_screenshot_dirs()
+                             if os.path.basename(d).startswith("Screenshots")), None)
+        dirs = [conventional or os.path.join(ROOT, "screenshots")]
+    return dirs[:3], "auto-detected"
+
+
+SCREENSHOTS_DIRS, WATCH_SOURCE = _resolve_watch_dirs()
+for _d in SCREENSHOTS_DIRS:
+    try:
+        os.makedirs(_d, exist_ok=True)
+    except OSError as e:
+        print("[config] could not create %s: %s" % (_d, e))
+# Primary folder: what /api/status headlines and what the UI shows first.
+SCREENSHOTS_DIR = SCREENSHOTS_DIRS[0]
 
 CAPTURE_DIR = os.path.join(ROOT, "captures")   # pasted images the user drops in
 ARCHIVE_DIR = os.path.join(ROOT, "archive")     # set-aside processed screenshots
@@ -50,7 +178,6 @@ STATE_PATH = os.path.join(ROOT, "descriptions.json")
 for d in (CAPTURE_DIR, ARCHIVE_DIR, EXPORT_DIR):
     os.makedirs(d, exist_ok=True)
 
-IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
 
 # --- state -------------------------------------------------------------------
 _lock = threading.Lock()
@@ -96,9 +223,14 @@ DELETED = set(_st["deleted"])        # filenames removed from Erol for good
 
 
 def list_images():
-    """Return all non-archived image files in the watched + capture folders."""
+    """Return all non-archived image files in the watched + capture folders.
+
+    Watched folders are scanned best-first; a filename present in more than one
+    folder is reported once, from the highest-priority folder.
+    """
     out = {}
-    for base, label in ((SCREENSHOTS_DIR, "screenshot"), (CAPTURE_DIR, "paste")):
+    sources = [(d, "screenshot") for d in SCREENSHOTS_DIRS] + [(CAPTURE_DIR, "paste")]
+    for base, label in sources:
         if not os.path.isdir(base):
             continue
         with os.scandir(base) as it:
@@ -108,7 +240,7 @@ def list_images():
                 name = e.name
                 if not e.name.lower().endswith(IMAGE_EXT):
                     continue
-                if name in ARCHIVED or name in DELETED:
+                if name in ARCHIVED or name in DELETED or name in out:
                     continue
                 try:
                     mtime = e.stat().st_mtime
@@ -120,6 +252,7 @@ def list_images():
                     "url": "/img/" + label + "/" + name.replace("#", "%23"),
                     "mtime": mtime,
                     "size": e.stat().st_size,
+                    "dir": base,
                 }
     return out
 
@@ -133,7 +266,11 @@ def resolve_path(src):
     if "\x00" in name or ".." in name or "/" in name or "\\" in name:
         return None
     if label == "screenshot":
-        return os.path.join(SCREENSHOTS_DIR, name) if os.path.isfile(os.path.join(SCREENSHOTS_DIR, name)) else None
+        for d in SCREENSHOTS_DIRS:
+            p = os.path.join(d, name)
+            if os.path.isfile(p):
+                return p
+        return None
     if label == "paste":
         return os.path.join(CAPTURE_DIR, name) if os.path.isfile(os.path.join(CAPTURE_DIR, name)) else None
     return None
@@ -190,8 +327,13 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(200, {"descriptions": DESCRIPTIONS,
                                      "archived": sorted(ARCHIVED)})
             elif path == "/api/status":
+                counts = {d: _dir_stats(d)[0] for d in SCREENSHOTS_DIRS}
                 self._send(200, {
+                    "hosted": False,               # local mode: folder is readable
                     "screenshots_dir": SCREENSHOTS_DIR,
+                    "screenshots_dirs": SCREENSHOTS_DIRS,
+                    "screenshots_counts": counts,
+                    "watch_source": WATCH_SOURCE,  # "config.json" | "auto-detected"
                     "capture_dir": CAPTURE_DIR,
                     "export_dir": EXPORT_DIR,
                     "watched_exists": os.path.isdir(SCREENSHOTS_DIR),
@@ -470,18 +612,20 @@ class Handler(BaseHTTPRequestHandler):
 
 # --- watcher -----------------------------------------------------------------
 def watch_loop(stop):
-    """Poll the watched folder; when new images appear, print a note (the UI
+    """Poll the watched folders; when new images appear, print a note (the UI
     polls /api/images, so no push is strictly required)."""
     seen = set()
     while not stop.is_set():
-        if os.path.isdir(SCREENSHOTS_DIR):
-            with os.scandir(SCREENSHOTS_DIR) as it:
-                try:
+        for base in SCREENSHOTS_DIRS:
+            if not os.path.isdir(base):
+                continue
+            try:
+                with os.scandir(base) as it:
                     for e in it:
                         if e.is_file() and e.name.lower().endswith(IMAGE_EXT):
                             seen.add(e.name)
-                except OSError:
-                    pass
+            except OSError:
+                pass
         time.sleep(1.5)
 
 
@@ -501,7 +645,9 @@ def main():
     print("=" * 60)
     print("Erol — screenshot issue logger")
     print("  Running at  http://%s:%d" % (args.host, port))
-    print("  Watching   %s" % SCREENSHOTS_DIR)
+    print("  Watching (%s):" % WATCH_SOURCE)
+    for d in SCREENSHOTS_DIRS:
+        print("    %s  [%d image(s)]" % (d, _dir_stats(d)[0]))
     print("  Exports to %s" % EXPORT_DIR)
     print("  Ctrl+C to stop.")
     print("=" * 60, flush=True)

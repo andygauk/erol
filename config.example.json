@@ -1,3 +1,4 @@
 {
+  "_comment": "Optional. Without this file Erol auto-detects your screenshot folder. Set a path (or a list of paths) here to watch exactly those instead.",
   "screenshots_dir": "C:\\Users\\you\\Pictures\\Screenshots"
 }

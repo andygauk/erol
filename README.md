@@ -80,10 +80,27 @@ cd erol
 python server.py
 ```
 
-Open **http://localhost:8000/** (or the LAN IP your machine shows). Erol watches a
-`screenshots/` folder next to the project by default.
+Open **http://localhost:8000/** (or the LAN IP your machine shows). Erol
+auto-detects your screenshot folder and starts watching it — take a screenshot
+and a card appears within a couple of seconds. The header shows the folder it's
+reading; hover it to see the full path.
 
-### Point it at your real screenshot folder
+### Which folder does it watch?
+
+On startup Erol picks the folders your OS actually saves screenshots into:
+
+| OS | Looked at, in order |
+|---|---|
+| Windows | the `Screenshots` shell folder (registry), `Pictures\Screenshots*`, `OneDrive\Pictures\Screenshots*` |
+| macOS | `~/Pictures/Screenshots`, `~/Desktop` |
+| Linux | `~/Pictures/Screenshots*`, `~/Desktop` |
+
+Folders that already contain screenshots win, newest activity first; up to three
+are watched at once. The `Screenshots*` glob matters on Windows: OneDrive sync
+conflict resolution can rename the real folder to `Screenshots 1` while the OS
+keeps saving there, so both are covered.
+
+### Override the auto-detected folder
 
 Copy the example config and edit the path:
 
@@ -95,7 +112,15 @@ cp config.example.json config.json
 { "screenshots_dir": "C:\\Users\\you\\Pictures\\Screenshots" }
 ```
 
-Erol will watch that folder and auto-signal every new screenshot it finds.
+A list works too, if you capture to more than one place:
+
+```json
+{ "screenshots_dir": ["C:\\Users\\you\\Pictures\\Screenshots", "D:\\bugshots"] }
+```
+
+Once `config.json` sets a path, Erol watches exactly that and stops guessing.
+Forward slashes (`C:/Users/you/Pictures/Screenshots`) are fine as well.
+
 
 ### LAN access (another device / your phone)
 
